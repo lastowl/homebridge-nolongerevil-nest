@@ -6,6 +6,14 @@ import {
 import { NoLongerEvilPlatform } from './platform';
 import { ThermostatApiClient, ThermostatState } from './api';
 
+type RangeThreshold = 'low' | 'high';
+
+interface RangeEdit {
+  low?: number;
+  high?: number;
+  lastThreshold: RangeThreshold;
+}
+
 export class NestThermostatAccessory {
   private readonly thermostatService: Service;
   private readonly humidityService: Service;
@@ -17,6 +25,9 @@ export class NestThermostatAccessory {
   private pollTimer?: NodeJS.Timeout;
   private readonly apiClient: ThermostatApiClient;
   private smartScheduleEnabled = true;
+
+  private pendingRangeEdit?: RangeEdit & { done: Promise<void> };
+  private rangeWriteTail: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly platform: NoLongerEvilPlatform,
@@ -366,31 +377,7 @@ export class NestThermostatAccessory {
   }
 
   async setCoolingThresholdTemperature(value: CharacteristicValue): Promise<void> {
-    const temperature = value as number;
-    this.platform.log.info(`Setting ${this.state.name} cooling threshold to ${temperature}°C`);
-
-    // Ensure minimum 1.5°C gap between low and high
-    const minGap = 1.5;
-    let lowTemp = this.state.targetTemperatureLow;
-    if (temperature <= lowTemp) {
-      lowTemp = temperature - minGap;
-      this.platform.log.info(`Adjusting heating threshold to ${lowTemp}°C to maintain minimum gap`);
-    }
-
-    try {
-      await this.apiClient.setTemperatureRange(
-        this.state.deviceId,
-        lowTemp,
-        temperature,
-      );
-      this.state.targetTemperatureHigh = temperature;
-      this.state.targetTemperatureLow = lowTemp;
-    } catch (error) {
-      this.platform.log.error('Failed to set cooling threshold:', error);
-      throw new this.platform.api.hap.HapStatusError(
-        this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
-      );
-    }
+    return this.queueRangeEdit('high', value as number);
   }
 
   getHeatingThresholdTemperature(): CharacteristicValue {
@@ -398,27 +385,56 @@ export class NestThermostatAccessory {
   }
 
   async setHeatingThresholdTemperature(value: CharacteristicValue): Promise<void> {
-    const temperature = value as number;
-    this.platform.log.info(`Setting ${this.state.name} heating threshold to ${temperature}°C`);
+    return this.queueRangeEdit('low', value as number);
+  }
 
-    // Ensure minimum 1.5°C gap between low and high
-    const minGap = 1.5;
-    let highTemp = this.state.targetTemperatureHigh;
-    if (temperature >= highTemp) {
-      highTemp = temperature + minGap;
-      this.platform.log.info(`Adjusting cooling threshold to ${highTemp}°C to maintain minimum gap`);
+  queueRangeEdit(threshold: RangeThreshold, value: number): Promise<void> {
+    if (this.pendingRangeEdit) {
+      this.pendingRangeEdit[threshold] = value;
+      this.pendingRangeEdit.lastThreshold = threshold;
+      return this.pendingRangeEdit.done;
+    }
+
+    const edit: RangeEdit = {
+      [threshold]: value,
+      lastThreshold: threshold,
+    };
+
+    const batchWindow = new Promise<void>(resolve => setTimeout(resolve, 50));
+    const done = Promise.all([this.rangeWriteTail, batchWindow]).then(() => {
+      this.pendingRangeEdit = undefined;
+      return this.applyRangeEdit(edit);
+    });
+
+    this.pendingRangeEdit = Object.assign(edit, { done });
+    this.rangeWriteTail = done.catch(() => {});
+    return done;
+  }
+
+  private async applyRangeEdit(edit: RangeEdit): Promise<void> {
+    const currentLow = this.state.targetTemperatureLow;
+    const currentHigh = this.state.targetTemperatureHigh;
+    let low = edit.low ?? currentLow;
+    let high = edit.high ?? currentHigh;
+
+    if (low === currentLow && high == currentHigh) {
+      return;
+    }
+
+    if (low >= high) {
+      if (edit.lastThreshold === 'high') {
+        low = high - 1.5;
+      } else {
+        high = low + 1.5;
+      }
     }
 
     try {
-      await this.apiClient.setTemperatureRange(
-        this.state.deviceId,
-        temperature,
-        highTemp,
-      );
-      this.state.targetTemperatureLow = temperature;
-      this.state.targetTemperatureHigh = highTemp;
+      await this.apiClient.setTemperatureRange(this.state.deviceId, low, high);
+      this.state.targetTemperatureLow = low;
+      this.state.targetTemperatureHigh = high;
     } catch (error) {
-      this.platform.log.error('Failed to set heating threshold:', error);
+      this.platform.log.error('Failed to set temperature range: ', error);
       throw new this.platform.api.hap.HapStatusError(
         this.platform.api.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE,
       );
